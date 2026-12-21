@@ -5,6 +5,15 @@ All notable changes to the MS SQL Manager extension will be documented in this f
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.23.0] - 2026-12-21
+
+### Fixed
+
+- **Multiple VS Code windows with MCP server enabled**
+  - Opening a second or third VS Code window no longer fails with `EADDRINUSE` on `mssqlManager.mcp.port` (`47815`).
+  - Additional windows verify the existing MS SQL Manager MCP listener via an authenticated `/health` check, enter **standby mode** silently, still support **MS SQL Manager: Copy MCP Server Configuration**, and automatically promote to host the MCP server if the primary window closes.
+  - Real port conflicts with unrelated processes still report the `EADDRINUSE` error so you can change `mssqlManager.mcp.port`.
+
 ## [0.22.0] - 2026-11-20
 
 ### Added

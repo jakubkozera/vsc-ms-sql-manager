@@ -12,7 +12,12 @@ import { DatabaseTarget, describeTarget, isReadOnlySql, targetKey } from './sqlA
 export const MCP_SERVER_NAME = 'mssql-manager';
 export const MCP_DEFAULT_PORT = 47815;
 const MCP_TOKEN_SECRET_KEY = 'mssqlManager.mcp.token';
+const MCP_HEALTH_PATH = '/health';
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
+const DEFAULT_PROBE_TIMEOUT_MS = 1000;
+const DEFAULT_STANDBY_POLL_INTERVAL_MS = 10_000;
+
+export type McpServerState = 'stopped' | 'running' | 'standby';
 
 export const MCP_SERVER_INSTRUCTIONS = [
     'Tools for Microsoft SQL Server databases connected in the MS SQL Manager VS Code extension.',
@@ -198,12 +203,75 @@ function sendJsonError(res: http.ServerResponse, status: number, message: string
 }
 
 /**
+ * Checks whether an MS SQL Manager MCP server with the same shared bearer token
+ * is already listening on `127.0.0.1:<port>`.
+ */
+export function probeMcpServer(port: number, token: string, timeoutMs = DEFAULT_PROBE_TIMEOUT_MS): Promise<boolean> {
+    return new Promise(resolve => {
+        let settled = false;
+        const done = (result: boolean) => {
+            if (!settled) {
+                settled = true;
+                resolve(result);
+            }
+        };
+
+        const req = http.request({
+            host: '127.0.0.1',
+            port,
+            path: MCP_HEALTH_PATH,
+            method: 'GET',
+            headers: { Authorization: `Bearer ${token}` },
+            timeout: timeoutMs
+        }, res => {
+            if (res.statusCode !== 200) {
+                res.resume();
+                done(false);
+                return;
+            }
+            const chunks: Buffer[] = [];
+            let size = 0;
+            res.on('data', (chunk: Buffer) => {
+                size += chunk.length;
+                if (size <= 4096) {
+                    chunks.push(chunk);
+                }
+            });
+            res.on('end', () => {
+                try {
+                    const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { service?: unknown };
+                    done(parsed?.service === MCP_SERVER_NAME);
+                } catch {
+                    done(false);
+                }
+            });
+            res.on('error', () => done(false));
+        });
+
+        req.on('timeout', () => {
+            req.destroy();
+            done(false);
+        });
+        req.on('error', () => done(false));
+        req.end();
+    });
+}
+
+/**
  * Local Streamable HTTP MCP server (127.0.0.1 only, bearer-token protected) hosted in the
  * extension host so any MCP client can reuse the connections opened in MS SQL Manager.
+ *
+ * When multiple VS Code windows are open, only one window binds the configured port
+ * (`running`); additional windows verify the existing listener via `/health` and enter
+ * `standby` mode, automatically promoting to `running` if the leader window closes.
  */
 export class SqlMcpHttpServer implements vscode.Disposable {
     private httpServer: http.Server | undefined;
     private port: number | undefined;
+    private standbyPort: number | undefined;
+    private standbyTimer: NodeJS.Timeout | undefined;
+    private promoteInFlight: Promise<boolean> | undefined;
+    private generation = 0;
     private token = '';
     private readonly sessions = new Map<string, StreamableHTTPServerTransport>();
 
@@ -212,15 +280,36 @@ export class SqlMcpHttpServer implements vscode.Disposable {
         private readonly service: DatabaseToolsService,
         private readonly outputChannel: vscode.OutputChannel,
         private readonly version: string,
-        private readonly confirmWriteFallback: WriteConfirmationFallback = vscodeWriteConfirmation
+        private readonly confirmWriteFallback: WriteConfirmationFallback = vscodeWriteConfirmation,
+        private readonly standbyPollIntervalMs: number = DEFAULT_STANDBY_POLL_INTERVAL_MS
     ) {}
+
+    get state(): McpServerState {
+        if (this.httpServer) {
+            return 'running';
+        }
+        return this.standbyPort !== undefined ? 'standby' : 'stopped';
+    }
 
     get isRunning(): boolean {
         return !!this.httpServer;
     }
 
+    get isStandby(): boolean {
+        return this.standbyPort !== undefined;
+    }
+
+    get isAvailable(): boolean {
+        return this.isRunning || this.isStandby;
+    }
+
+    get activePort(): number | undefined {
+        return this.port ?? this.standbyPort;
+    }
+
     get url(): string | undefined {
-        return this.port ? `http://127.0.0.1:${this.port}/mcp` : undefined;
+        const port = this.activePort;
+        return port ? `http://127.0.0.1:${port}/mcp` : undefined;
     }
 
     async getToken(): Promise<string> {
@@ -235,34 +324,69 @@ export class SqlMcpHttpServer implements vscode.Disposable {
         return this.token;
     }
 
-    async start(port: number): Promise<void> {
+    async start(port: number): Promise<McpServerState> {
         if (this.httpServer) {
-            return;
+            return 'running';
         }
-        await this.getToken();
+        if (this.standbyPort !== undefined) {
+            if (this.standbyPort === port) {
+                return 'standby';
+            }
+            this.clearStandby();
+        }
+        const token = await this.getToken();
+        const gen = ++this.generation;
 
-        const server = http.createServer((req, res) => {
-            this.handle(req, res).catch(error => {
-                this.outputChannel.appendLine(`[MCP] Request failed: ${error}`);
-                sendJsonError(res, 500, 'Internal server error');
+        try {
+            const server = await this.bindServer(port);
+            if (gen !== this.generation) {
+                server.closeAllConnections?.();
+                await new Promise<void>(resolve => server.close(() => resolve()));
+                return this.state;
+            }
+            this.httpServer = server;
+            const address = server.address();
+            this.port = typeof address === 'object' && address ? address.port : port;
+            this.outputChannel.appendLine(`[MCP] Server listening on ${this.url}`);
+            return 'running';
+        } catch (error) {
+            const code = (error as NodeJS.ErrnoException | undefined)?.code;
+            if (code === 'EADDRINUSE' && port > 0 && await probeMcpServer(port, token)) {
+                if (gen !== this.generation) {
+                    return this.state;
+                }
+                this.enterStandby(port);
+                this.outputChannel.appendLine(
+                    `[MCP] Another VS Code window is already hosting the MCP server on port ${port}; running in standby mode`
+                );
+                return 'standby';
+            }
+            throw error;
+        }
+    }
+
+    /**
+     * When in standby mode, checks whether the leader window is still hosting the port
+     * and attempts to take over if it has closed.
+     */
+    tryPromote(): Promise<boolean> {
+        if (this.httpServer) {
+            return Promise.resolve(true);
+        }
+        if (this.standbyPort === undefined) {
+            return Promise.resolve(false);
+        }
+        if (!this.promoteInFlight) {
+            this.promoteInFlight = this.doTryPromote().finally(() => {
+                this.promoteInFlight = undefined;
             });
-        });
-
-        await new Promise<void>((resolve, reject) => {
-            server.once('error', reject);
-            server.listen(port, '127.0.0.1', () => {
-                server.off('error', reject);
-                resolve();
-            });
-        });
-
-        this.httpServer = server;
-        const address = server.address();
-        this.port = typeof address === 'object' && address ? address.port : port;
-        this.outputChannel.appendLine(`[MCP] Server listening on ${this.url}`);
+        }
+        return this.promoteInFlight;
     }
 
     async stop(): Promise<void> {
+        this.generation++;
+        this.clearStandby();
         for (const transport of this.sessions.values()) {
             await transport.close().catch(() => undefined);
         }
@@ -297,15 +421,94 @@ export class SqlMcpHttpServer implements vscode.Disposable {
         }, null, 2);
     }
 
+    private bindServer(port: number): Promise<http.Server> {
+        const server = http.createServer((req, res) => {
+            this.handle(req, res).catch(error => {
+                this.outputChannel.appendLine(`[MCP] Request failed: ${error}`);
+                sendJsonError(res, 500, 'Internal server error');
+            });
+        });
+
+        return new Promise<http.Server>((resolve, reject) => {
+            server.once('error', reject);
+            server.listen(port, '127.0.0.1', () => {
+                server.off('error', reject);
+                resolve(server);
+            });
+        });
+    }
+
+    private enterStandby(port: number): void {
+        this.clearStandby();
+        this.standbyPort = port;
+        if (this.standbyPollIntervalMs > 0) {
+            this.standbyTimer = setInterval(() => {
+                void this.tryPromote();
+            }, this.standbyPollIntervalMs);
+            this.standbyTimer.unref?.();
+        }
+    }
+
+    private clearStandby(): void {
+        if (this.standbyTimer) {
+            clearInterval(this.standbyTimer);
+            this.standbyTimer = undefined;
+        }
+        this.standbyPort = undefined;
+    }
+
+    private async doTryPromote(): Promise<boolean> {
+        const port = this.standbyPort;
+        const gen = this.generation;
+        if (port === undefined || this.httpServer) {
+            return !!this.httpServer;
+        }
+        if (await probeMcpServer(port, this.token)) {
+            return false;
+        }
+        if (gen !== this.generation || this.standbyPort !== port) {
+            return false;
+        }
+        try {
+            const server = await this.bindServer(port);
+            if (gen !== this.generation || this.standbyPort !== port) {
+                server.closeAllConnections?.();
+                await new Promise<void>(resolve => server.close(() => resolve()));
+                return false;
+            }
+            this.clearStandby();
+            this.httpServer = server;
+            const address = server.address();
+            this.port = typeof address === 'object' && address ? address.port : port;
+            this.outputChannel.appendLine(`[MCP] Promoted from standby; server now listening on ${this.url}`);
+            return true;
+        } catch (error) {
+            const code = (error as NodeJS.ErrnoException | undefined)?.code;
+            if (code !== 'EADDRINUSE') {
+                this.outputChannel.appendLine(`[MCP] Standby promotion failed: ${error}`);
+            }
+            return false;
+        }
+    }
+
     private async handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
         const path = (req.url ?? '/').split('?')[0];
-        if (path !== '/mcp') {
+        if (path !== '/mcp' && path !== MCP_HEALTH_PATH) {
             sendJsonError(res, 404, 'Not found');
             return;
         }
         if (!isAuthorizedRequest(req.headers.authorization, this.token)) {
             res.setHeader('WWW-Authenticate', 'Bearer');
             sendJsonError(res, 401, 'Unauthorized');
+            return;
+        }
+        if (path === MCP_HEALTH_PATH) {
+            if (req.method !== 'GET') {
+                sendJsonError(res, 405, 'Method not allowed');
+                return;
+            }
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ service: MCP_SERVER_NAME, version: this.version }));
             return;
         }
 

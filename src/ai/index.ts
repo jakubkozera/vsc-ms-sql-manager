@@ -60,7 +60,7 @@ export function registerAiIntegrations(context: vscode.ExtensionContext, deps: A
 
     async function syncMcpSettings(): Promise<void> {
         const { enabled, port } = getMcpSettings();
-        if (enabled && mcpServer.isRunning && activePort === port) {
+        if (enabled && mcpServer.isAvailable && activePort === port) {
             return;
         }
         try {
@@ -88,6 +88,12 @@ export function registerAiIntegrations(context: vscode.ExtensionContext, deps: A
             }
         }),
 
+        vscode.window.onDidChangeWindowState(state => {
+            if (state.focused && mcpServer.isStandby) {
+                void mcpServer.tryPromote();
+            }
+        }),
+
         vscode.commands.registerCommand('mssqlManager.connectMcp', () => mcpConnectWebview.show()),
 
         vscode.commands.registerCommand('mssqlManager.copyMcpConfig', async () => {
@@ -107,7 +113,7 @@ export function registerAiIntegrations(context: vscode.ExtensionContext, deps: A
                 return;
             }
             await applyMcpSettings();
-            if (!mcpServer.isRunning) {
+            if (!mcpServer.isAvailable) {
                 return;
             }
             await vscode.env.clipboard.writeText(await mcpServer.getClientConfig());

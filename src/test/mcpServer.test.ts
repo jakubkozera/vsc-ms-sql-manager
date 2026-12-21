@@ -1,4 +1,5 @@
 import * as assert from 'assert';
+import * as http from 'http';
 import * as sinon from 'sinon';
 import * as vscode from 'vscode';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -6,7 +7,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { ElicitRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import type { ElicitResult } from '@modelcontextprotocol/sdk/types.js';
-import { SqlMcpHttpServer, createSqlMcpServer, isAuthorizedRequest } from '../ai/mcpServer';
+import { SqlMcpHttpServer, createSqlMcpServer, isAuthorizedRequest, probeMcpServer } from '../ai/mcpServer';
 import { DatabaseToolsService } from '../ai/databaseToolsService';
 import { FakeConnection, createServiceFixture } from './helpers/databaseToolsFixtures';
 
@@ -229,6 +230,108 @@ suite('MCP server', () => {
             assert.ok(text.includes('database="Sales"'));
 
             await client.close();
+        });
+
+        test('exposes authenticated /health endpoint', async () => {
+            const port = httpServer.activePort!;
+            const token = await httpServer.getToken();
+
+            assert.strictEqual(await probeMcpServer(port, token), true);
+            assert.strictEqual(await probeMcpServer(port, 'wrong-token'), false);
+        });
+
+        test('second instance enters standby on the same port and promotes when leader stops', async () => {
+            const sharedSecrets = {
+                get: async (key: string) => storedSecrets.get(key),
+                store: async (key: string, value: string) => { storedSecrets.set(key, value); },
+                delete: async (key: string) => { storedSecrets.delete(key); },
+                onDidChange: new vscode.EventEmitter<vscode.SecretStorageChangeEvent>().event
+            } as unknown as vscode.SecretStorage;
+            const { service } = createServiceFixture(sandbox, twoDatabases);
+            const standby = new SqlMcpHttpServer(
+                sharedSecrets,
+                service,
+                { appendLine: () => undefined } as unknown as vscode.OutputChannel,
+                '1.0.0-test',
+                undefined,
+                0
+            );
+
+            try {
+                const port = httpServer.activePort!;
+                const state = await standby.start(port);
+                assert.strictEqual(state, 'standby');
+                assert.strictEqual(standby.state, 'standby');
+                assert.strictEqual(standby.isRunning, false);
+                assert.strictEqual(standby.isStandby, true);
+                assert.strictEqual(standby.isAvailable, true);
+                assert.strictEqual(standby.url, httpServer.url);
+
+                const config = JSON.parse(await standby.getClientConfig());
+                assert.strictEqual(config.mcpServers['mssql-manager'].url, httpServer.url);
+                assert.strictEqual(
+                    config.mcpServers['mssql-manager'].headers.Authorization,
+                    `Bearer ${await httpServer.getToken()}`
+                );
+
+                // While leader is still running, promotion should not take over.
+                assert.strictEqual(await standby.tryPromote(), false);
+                assert.strictEqual(standby.state, 'standby');
+
+                // Once leader stops, standby promotes and serves MCP requests.
+                await httpServer.stop();
+                assert.strictEqual(await standby.tryPromote(), true);
+                assert.strictEqual(standby.state, 'running');
+                assert.strictEqual(standby.isRunning, true);
+                assert.strictEqual(standby.isStandby, false);
+
+                const client = new Client({ name: 'failover-client', version: '1.0.0' });
+                const transport = new StreamableHTTPClientTransport(new URL(standby.url!), {
+                    requestInit: { headers: { Authorization: `Bearer ${await standby.getToken()}` } }
+                });
+                await client.connect(transport);
+                const tools = await client.listTools();
+                assert.ok(tools.tools.some(t => t.name === 'list_databases'));
+                await client.close();
+            } finally {
+                await standby.stop();
+            }
+        });
+
+        test('still rejects EADDRINUSE when port is occupied by an unrelated server', async () => {
+            const blocker = http.createServer((_req, res) => {
+                res.writeHead(200, { 'Content-Type': 'text/plain' });
+                res.end('not mcp');
+            });
+            await new Promise<void>(resolve => blocker.listen(0, '127.0.0.1', () => resolve()));
+            const blockerPort = (blocker.address() as { port: number }).port;
+
+            const secrets = {
+                get: async (key: string) => storedSecrets.get(key),
+                store: async (key: string, value: string) => { storedSecrets.set(key, value); },
+                delete: async (key: string) => { storedSecrets.delete(key); },
+                onDidChange: new vscode.EventEmitter<vscode.SecretStorageChangeEvent>().event
+            } as unknown as vscode.SecretStorage;
+            const { service } = createServiceFixture(sandbox, twoDatabases);
+            const contender = new SqlMcpHttpServer(
+                secrets,
+                service,
+                { appendLine: () => undefined } as unknown as vscode.OutputChannel,
+                '1.0.0-test',
+                undefined,
+                0
+            );
+
+            try {
+                await assert.rejects(
+                    () => contender.start(blockerPort),
+                    (err: NodeJS.ErrnoException) => err.code === 'EADDRINUSE'
+                );
+                assert.strictEqual(contender.state, 'stopped');
+            } finally {
+                await contender.stop();
+                await new Promise<void>(resolve => blocker.close(() => resolve()));
+            }
         });
     });
 });
